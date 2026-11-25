@@ -130,11 +130,26 @@ filter_GBM <- celligner_gbm %>%
     subtype %in% c("Glioblastoma", "Glioblastoma Multiforme")
   )
 
-# Define coarse cluster based on UMAP2
-filter_GBM$cluster <- ifelse(filter_GBM$umap2 > 9.5, "Glial", "Mesenchymal")
+# Define clusters by UMAP1/UMAP2 boxes (models outside both boxes get NA)
+in_mes   <- filter_GBM$umap1 > 4.4 & filter_GBM$umap1 <= 7 & filter_GBM$umap2 > 5 & filter_GBM$umap2 <= 9.5
+in_glial <- filter_GBM$umap1 > 2 & filter_GBM$umap1 <= 4.4 & filter_GBM$umap2 > 9.5 & filter_GBM$umap2 <= 16
+filter_GBM$cluster <- dplyr::case_when(
+  in_mes   ~ "Mesenchymal",
+  in_glial ~ "Glial",
+  TRUE     ~ NA_character_
+)
+filter_GBM <- filter_GBM %>%
+  dplyr::group_by(ModelID) %>%
+  dplyr::mutate(cluster = dplyr::case_when(
+    any(cluster == "Mesenchymal", na.rm = TRUE) ~ "Mesenchymal",
+    any(cluster == "Glial", na.rm = TRUE)       ~ "Glial",
+    TRUE                                        ~ NA_character_
+  )) %>%
+  dplyr::ungroup() %>%
+  dplyr::distinct(ModelID, .keep_all = TRUE)
 
 # Stacked bar frequencies of model growth patterns/clusters
-p_growth_labels <- ggplot(filter_GBM, aes(x = modelType, fill = GrowthPattern)) +
+p_growth_labels <- ggplot(dplyr::filter(filter_GBM, !is.na(cluster)), aes(x = modelType, fill = GrowthPattern)) +
   geom_bar(position = "fill", stat = "count") +
   facet_wrap(~ cluster) +
   labs(
@@ -151,7 +166,7 @@ p_growth_labels <- ggplot(filter_GBM, aes(x = modelType, fill = GrowthPattern)) 
   )+
   geom_text(
     stat = "count",
-    aes(label = ..count..),
+    aes(label = after_stat(count)),
     position = position_fill(vjust = 0.5),
     size = 4, color = "white"
   ) +
@@ -186,6 +201,7 @@ exp_trad <- read.csv(
 exp_all <- rbind(exp_nextgen, exp_trad)
 
 colnames(exp_all) <- gsub("\\..*$", "", colnames(exp_all))
+colnames(exp_all)[1] <- "ModelID" 
 
 # SOX2 and OLIG1
 exp_depmap <- exp_all[, c("ModelID", "SOX2", "OLIG1")]
@@ -237,7 +253,7 @@ ggsave(
 # Glial vs Mesenchymal Gene Expression
 # Glial / Mesenchymal IDs
 Glial_IDs <- filter_GBM %>%
-  dplyr::filter(cluster == "Glial", modelType != "Traditional") %>%
+  dplyr::filter(cluster == "Glial") %>%
   dplyr::pull(ModelID)
 
 Mes_IDs <- filter_GBM %>%
@@ -260,6 +276,11 @@ meta_cols <- intersect(colnames(exp_filtered),
 expression_data <- exp_filtered[, setdiff(colnames(exp_filtered), meta_cols)]
 cluster_labels  <- exp_filtered$cluster
 
+# Remove non-expressed genes: mean expression == 0 across the Glial/Mes samples
+gene_means      <- colMeans(expression_data, na.rm = TRUE)
+nonexpressed    <- is.na(gene_means) | gene_means == 0
+expression_data <- expression_data[, !nonexpressed, drop = FALSE]
+
 # Initialize vectors
 logFC    <- numeric(ncol(expression_data))
 p_values <- numeric(ncol(expression_data))
@@ -274,7 +295,7 @@ for (i in seq_len(ncol(expression_data))) {
     
     mean_glial <- mean(glial_values, na.rm = TRUE)
     mean_mes   <- mean(mes_values,   na.rm = TRUE)
-    logFC[i]   <- log2(mean_glial + 1) - log2(mean_mes + 1)
+    logFC[i] <- mean_glial - mean_mes
     
     t_test     <- t.test(glial_values, mes_values)
     p_values[i] <- t_test$p.value
@@ -288,15 +309,13 @@ for (i in seq_len(ncol(expression_data))) {
 valid_idx <- !is.na(logFC) & !is.na(p_values)
 
 volcano_data <- data.frame(
-  Gene      = colnames(expression_data)[valid_idx],
-  LogFC     = logFC[valid_idx],
-  # first pass FDR to get logP, then re-do FDR cleanly below
-  LogPValue = -log10(p.adjust(p_values[valid_idx], method = "fdr"))
+  Gene        = colnames(expression_data)[valid_idx],
+  LogFC       = logFC[valid_idx],
+  raw_p_value = p_values[valid_idx]
 )
 
-# Back-transform to raw p-values and re-do FDR
-volcano_data$raw_p_value <- 10^(-volcano_data$LogPValue)
-volcano_data$q_value     <- p.adjust(volcano_data$raw_p_value, method = "fdr")
+volcano_data$q_value   <- p.adjust(volcano_data$raw_p_value, method = "fdr")
+volcano_data$LogPValue <- -log10(volcano_data$q_value)
 
 # Significance categories
 volcano_data$Significance <- ifelse(
@@ -305,18 +324,14 @@ volcano_data$Significance <- ifelse(
          "Not Significant")
 )
 
-# Top 10 up / down
-top_right_genes <- volcano_data %>%
-  dplyr::filter(q_value < 0.001, LogFC > 1) %>%
-  dplyr::arrange(q_value) %>%
-  head(10)
-
-top_left_genes <- volcano_data %>%
-  dplyr::filter(q_value < 0.001, LogFC < -1) %>%
-  dplyr::arrange(q_value) %>%
-  head(10)
-
-top_genes <- rbind(top_right_genes, top_left_genes)
+# Genes to label
+label_genes <- c("SLC35F1", "PTPRZ1", "TTYH1", "PMP2", "SOX2", "OLIG1",
+                 "VEGFC", "PROCR", "DAB2", "IGFBP6", "MME")
+top_genes <- volcano_data %>% dplyr::filter(Gene %in% label_genes)
+missing_genes <- setdiff(label_genes, top_genes$Gene)
+if (length(missing_genes) > 0) {
+  warning("Genes not found in volcano data: ", paste(missing_genes, collapse = ", "))
+}
 
 # Plot
 p_volcano <- ggplot(volcano_data, aes(x = LogFC, y = -log10(q_value), label = Gene)) +
@@ -329,14 +344,21 @@ p_volcano <- ggplot(volcano_data, aes(x = LogFC, y = -log10(q_value), label = Ge
     )
   ) +
   ggrepel::geom_text_repel(
-    data = top_genes,
-    aes(label = Gene),
-    size = 3, max.overlaps = Inf, box.padding = 0.3, point.padding = 0.3
-  ) +
-  ggrepel::geom_text_repel(
-    aes(label = ifelse(Gene %in% c("SOX2", "OLIG1"), as.character(Gene), "")),
-    size = 3, fontface = "bold", max.overlaps = Inf,
-    box.padding = 0.5, point.padding = 0.5
+    data = dplyr::mutate(
+      volcano_data,
+      label_text = ifelse(Gene %in% label_genes, Gene, "")
+    ),
+    aes(label = label_text),
+    nudge_x = ifelse(
+      volcano_data$Gene %in% label_genes,
+      ifelse(volcano_data$LogFC > 0, 1, -1) * 1.5, 0
+    ),
+    size = 3, max.overlaps = Inf,
+    box.padding = 0.8, point.padding = 0.5, force = 5, force_pull = 0.5,
+    max.iter = 100000,
+    min.segment.length = 0,  # always draw a connecting line
+    segment.color = "grey50", segment.size = 0.3,
+    seed = 1
   ) +
   labs(
     x = "Log2 Fold Change",
